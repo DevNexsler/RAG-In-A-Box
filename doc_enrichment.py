@@ -188,6 +188,14 @@ NEARBY SAME-CHANNEL CONTEXT CANDIDATES
 {context_text}"""
 
 _TAXONOMY_INSTRUCTION = """
+The taxonomy below is background reference data for classification only. It is
+NOT part of the document and is NOT evidence about it. Folder and tag names may
+contain people's names, addresses and units that have nothing to do with this
+document. Never copy a name, address, unit or fact from the taxonomy into
+summary, entities, key_facts, keywords, topics or any context_* field; those
+come only from the document and nearby messages. Choose a folder named after a
+person or address only when the document or a nearby message itself names that
+person or address; otherwise choose its broader parent folder.
 For "doc_type": select ONLY from Available Document Types below. Use the exact
 names. Prefer one primary type; add a second only when both clearly apply. If
 none fit, use ["unclassified"]. Do not invent new type labels.
@@ -683,16 +691,44 @@ def _repair_context_omissions(
     enrichment: dict[str, str],
     primary_text: str,
     context_text: str,
+    *,
+    title: str = "",
+    taxonomy_text: str = "",
 ) -> dict[str, str]:
-    """Preserve provenance when a model uses context but omits context_* fields.
+    """Repair context provenance in a parsed enrichment.
 
-    Key facts and keywords that only the nearby context supports are moved to
-    context_key_facts, so the row does not claim another message's facts.
+    First, when the model used nearby context but omitted the context_* fields,
+    those fields are filled in, and key facts and keywords that only the nearby
+    context supports are moved to context_key_facts, so the row does not claim
+    another message's facts.
+
+    Then every name and address the context_* fields claim must appear in a
+    nearby message. The prompt also carries the taxonomy's folder list, which
+    is a roster of tenants and addresses, and the model cites it as if it were
+    context. See ``_enforce_context_provenance``.
     """
     context_text = (context_text or "").strip()
-    if not context_text:
-        return enrichment
+    repaired = (
+        _infer_omitted_context_fields(enrichment, primary_text, context_text)
+        if context_text
+        else dict(enrichment)
+    )
+    return _normalize_context_consistency(
+        _enforce_context_provenance(
+            repaired,
+            primary_text=f"{title}\n{primary_text}",
+            context_text=context_text,
+            taxonomy_text=taxonomy_text,
+        )
+    )
 
+
+def _infer_omitted_context_fields(
+    enrichment: dict[str, str],
+    primary_text: str,
+    context_text: str,
+) -> dict[str, str]:
+    """Fill context_* fields the model left out after using nearby context."""
     repaired = dict(enrichment)
     copied_values: list[str] = []
     had_context_fields = _has_context_fields(repaired)
@@ -735,6 +771,463 @@ def _repair_context_omissions(
             "structured context fields; provenance inferred from prompt context."
         )
     return _normalize_context_consistency(repaired)
+
+
+# --- Context provenance ------------------------------------------------------
+#
+# The extraction prompt mixes three sources of names: the primary item, the
+# nearby messages and the taxonomy block. Case folders there are named
+# "<Lastname>-<Firstname>-<street address>-Unit-<n>", so the folder list is a
+# roster of tenants and addresses, and the model cites it as context: given a
+# photo whose only nearby message gave a building number and a unit, it wrote
+# that the property "is associated with tenant <name>", taking the name, and
+# the wrong unit, from a folder (2026-12-05 real-traffic replay, failure
+# mode 2).
+
+_CONTEXT_CONTENT_KEYS = (
+    "enr_context_entities_people",
+    "enr_context_entities_places",
+    "enr_context_entities_orgs",
+    "enr_context_entities_dates",
+    "enr_context_topics",
+    "enr_context_key_facts",
+)
+_CONTEXT_STRING_KEYS = (
+    *_CONTEXT_CONTENT_KEYS,
+    "enr_context_relationship",
+    "enr_context_confidence",
+    "enr_context_source_message_ids",
+    "enr_context_warning",
+)
+_PEOPLE_KEYS = (
+    "enr_entities_people",
+    "enr_atomic_entities_people",
+    "enr_context_entities_people",
+)
+# Name parts that say nothing about who is meant: titles, suffixes. Single
+# letters (middle initials) are skipped too, by length.
+_NAME_FILLER = frozenset({"mr", "mrs", "ms", "miss", "dr", "jr", "sr", "ii", "iii", "iv"})
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_CAPITALIZED_WORD_RE = re.compile(r"[A-Z][A-Za-z0-9]*")
+# One spelling per address word, so "12 Oak Avenue" matches "12 Oak Ave" and
+# "Apt 5" or "# 5" matches "Unit 5".
+_PLACE_SPELLINGS = {
+    "street": "st",
+    "avenue": "ave",
+    "av": "ave",
+    "road": "rd",
+    "boulevard": "blvd",
+    "drive": "dr",
+    "lane": "ln",
+    "court": "ct",
+    "place": "pl",
+    "terrace": "ter",
+    "highway": "hwy",
+    "circle": "cir",
+    "parkway": "pkwy",
+    "north": "n",
+    "south": "s",
+    "east": "e",
+    "west": "w",
+    "apartment": "unit",
+    "apt": "unit",
+    "suite": "unit",
+    "ste": "unit",
+}
+# A street type is often added or left out ("48 N Elm" vs "48 N Elm St"),
+# so it is not evidence either way.
+_STREET_TYPES = frozenset(
+    {"st", "ave", "rd", "blvd", "dr", "ln", "ct", "pl", "ter", "hwy", "cir", "pkwy", "way", "pike"}
+)
+_STREET_TYPE_PATTERN = (
+    r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court"
+    r"|Pl|Place|Ter|Terrace|Hwy|Highway|Cir|Circle|Pkwy|Parkway|Way|Pike)\b\.?"
+)
+# A unit designator: "Unit E", "Apt 3B", "Suite 100", "# 5". The value must be
+# a number or a single letter, so "unit price" and "suite of rooms" are not units.
+_UNIT_PATTERN = (
+    r"(?:(?i:unit|apt|apartment|suite|ste)\.?\s*#?\s*(?:\d+[A-Za-z]?|[A-Za-z]\d*)"
+    r"|#\s*\d{1,4})\b"
+)
+_STREET_ADDRESS_RE = re.compile(
+    r"(?<![\w$.,#/-])\d{1,5}[A-Za-z]?\b"
+    r"(?:"
+    # "48 N Elm", "48 North Elm St"
+    r"\s+(?:[NSEW]\.?|North|South|East|West)(?:\s+[A-Z][A-Za-z'-]*){1,3}"
+    rf"(?:\s+{_STREET_TYPE_PATTERN})?"
+    # "12 Oak Ave", "100 Example Lane"
+    rf"|(?:\s+[A-Z][A-Za-z'-]*){{1,3}}?\s+{_STREET_TYPE_PATTERN}"
+    r")"
+    rf"(?:,?\s+{_UNIT_PATTERN})?"
+)
+_UNIT_RE = re.compile(rf"(?<!\w){_UNIT_PATTERN}")
+# A case folder: two to four capitalized name words, then a street number and
+# the street, e.g. "Doe-Jane-48-N-Elm-Unit-2". The street number must not
+# be a year, so "Rent-Roll-2024-Q1" is not a person.
+_CASE_FOLDER_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z']+(?:-[A-Z][A-Za-z']+){1,3})"
+    r"-(?!(?:19|20)\d{2}\b)\d{1,5}[A-Za-z]?-[A-Za-z]"
+)
+_MESSAGE_SECTION_RE = re.compile(r"(?:BEFORE|AFTER) MESSAGES")
+
+
+class _ContextMessage:
+    """One nearby message as rendered in the prompt: its header and text."""
+
+    def __init__(self, text: str) -> None:
+        header = text.split("\n", 1)[0]
+        self.ids = tuple(dict.fromkeys(_context_message_ids(header)))
+        self.name_words = _name_word_sequence(text)
+        self.place_tokens = _place_tokens(text)
+        self.provenance_id = next(
+            (
+                match.group(1)
+                for match in re.finditer(r"\bsource_message_id=([^\]\s]+)", header)
+            ),
+            self.ids[0] if self.ids else "",
+        )
+
+
+def _context_messages(context_text: str) -> list[_ContextMessage]:
+    """Split the prompt's nearby-context block into messages.
+
+    A message starts at a "[BEFORE ...]" or "[AFTER ...]" header line and runs
+    until the next header, so a multi-line message stays whole.
+    """
+    blocks: list[list[str]] = []
+    for line in (context_text or "").splitlines():
+        stripped = line.strip()
+        if _MESSAGE_SECTION_RE.fullmatch(stripped):
+            blocks.append([])
+            continue
+        if stripped.startswith("[") or not blocks:
+            blocks.append([line])
+        else:
+            blocks[-1].append(line)
+    return [
+        _ContextMessage("\n".join(block))
+        for block in blocks
+        if "\n".join(block).strip()
+    ]
+
+
+def _name_word_sequence(text: str) -> tuple[str, ...]:
+    return tuple(
+        token
+        for token in _WORD_RE.findall((text or "").lower())
+        if len(token) > 1 and token not in _NAME_FILLER
+    )
+
+
+def _name_tokens(name: str) -> frozenset[str]:
+    return frozenset(_name_word_sequence(name))
+
+
+def _names_run(words: tuple[str, ...], name: frozenset[str]) -> bool:
+    """Whether the name's words appear next to each other, in any order.
+
+    "Quill, Marta" names Marta Quill; "Marta Quill and Owen Barrow" does not
+    name a "Marta Barrow".
+    """
+    size = len(name)
+    return any(
+        frozenset(words[start : start + size]) == name
+        for start in range(len(words) - size + 1)
+    )
+
+
+def _place_tokens(text: str) -> tuple[str, ...]:
+    text = re.sub(r"#\s*(?=[A-Za-z0-9])", " unit ", text or "")
+    tokens: list[str] = []
+    for token in _WORD_RE.findall(text.lower()):
+        token = _PLACE_SPELLINGS.get(token, token)
+        if token in _STREET_TYPES or (token == "unit" and tokens[-1:] == ["unit"]):
+            continue
+        tokens.append(token)
+    return tuple(tokens)
+
+
+def _contains_sequence(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    size = len(needle)
+    return any(
+        haystack[start : start + size] == needle
+        for start in range(len(haystack) - size + 1)
+    )
+
+
+def _place_parts(place: str) -> list[tuple[str, ...]]:
+    """A place's comma-separated parts, each of which must appear in one source."""
+    return [
+        tokens
+        for tokens in (_place_tokens(part) for part in re.split(r"[,;]", place))
+        if tokens
+    ]
+
+
+def _fact_places(fact: str) -> list[str]:
+    return [match.group(0) for match in _STREET_ADDRESS_RE.finditer(fact)] + [
+        match.group(0) for match in _UNIT_RE.finditer(fact)
+    ]
+
+
+def _fact_mentions_name(fact_capitalized: frozenset[str], name: frozenset[str]) -> bool:
+    """A name is mentioned when each of its words is written capitalized in the fact."""
+    return bool(name) and name <= fact_capitalized
+
+
+def _capitalized_words(text: str) -> frozenset[str]:
+    return frozenset(word.lower() for word in _CAPITALIZED_WORD_RE.findall(text))
+
+
+def _taxonomy_case_names(taxonomy_text: str) -> list[frozenset[str]]:
+    return [
+        tokens
+        for tokens in (
+            _name_tokens(match.group(1).replace("-", " "))
+            for match in _CASE_FOLDER_RE.finditer(taxonomy_text or "")
+        )
+        if tokens
+    ]
+
+
+class _Evidence:
+    """Where a name or place may come from: nearby messages, and the primary item.
+
+    Messages the model cited in context_source_message_ids are tried first;
+    when it cited none that exist, every nearby message counts. A value found
+    only in an uncited message is kept, and that message is added to the
+    citations, so the row names where the value came from.
+    """
+
+    def __init__(self, messages: list[_ContextMessage], cited_ids: list[str], primary_text: str):
+        cited = set(cited_ids)
+        self.cited = [message for message in messages if cited & set(message.ids)]
+        self.messages = self.cited + [
+            message for message in messages if message not in self.cited
+        ]
+        self.primary_words = frozenset(_WORD_RE.findall((primary_text or "").lower()))
+        self.primary_place_tokens = _place_tokens(primary_text)
+        self.added_ids: list[str] = []
+
+    def cite(self, used: Iterable[_ContextMessage]) -> None:
+        if not self.cited:
+            return
+        for message in used:
+            if message not in self.cited and message.provenance_id:
+                if message.provenance_id not in self.added_ids:
+                    self.added_ids.append(message.provenance_id)
+
+    def message_for_name(self, name: frozenset[str]) -> _ContextMessage | None:
+        return next((m for m in self.messages if _names_run(m.name_words, name)), None)
+
+    def message_for_place(self, place: str) -> _ContextMessage | None:
+        parts = _place_parts(place)
+        return next(
+            (
+                m
+                for m in self.messages
+                if all(_contains_sequence(m.place_tokens, part) for part in parts)
+            ),
+            None,
+        )
+
+    def name_in_primary(self, name: frozenset[str]) -> bool:
+        return name <= self.primary_words
+
+    def place_in_primary(self, place: str) -> bool:
+        return all(
+            _contains_sequence(self.primary_place_tokens, part)
+            for part in _place_parts(place)
+        )
+
+    def fact_sources(
+        self, fact: str, names: list[frozenset[str]]
+    ) -> list[_ContextMessage] | None:
+        """The messages a context fact's names and addresses come from.
+
+        None when one of them appears neither in a nearby message nor in the
+        primary item. A fact that names nothing is sourced by nothing ([]).
+        """
+        used: list[_ContextMessage] = []
+        capitalized = _capitalized_words(fact)
+        for name in names:
+            if not _fact_mentions_name(capitalized, name) or self.name_in_primary(name):
+                continue
+            message = self.message_for_name(name)
+            if message is None:
+                return None
+            used.append(message)
+        for place in _fact_places(fact):
+            if not _place_parts(place) or self.place_in_primary(place):
+                continue
+            message = self.message_for_place(place)
+            if message is None:
+                return None
+            used.append(message)
+        return used
+
+
+def _has_values(value: str | None) -> bool:
+    """Whether a stored field holds anything; an empty JSON array does not."""
+    value = (value or "").strip()
+    return bool(value) and value != "[]"
+
+
+def _enforce_context_provenance(
+    enrichment: dict[str, str],
+    *,
+    primary_text: str,
+    context_text: str,
+    taxonomy_text: str,
+) -> dict[str, str]:
+    """Drop names and addresses the context_* fields cannot source.
+
+    - With no nearby context in the prompt, every context_* field is cleared.
+    - Each value in context_entities_people and context_entities_places must
+      appear in a nearby message.
+    - Each person or address a context_key_facts fact names must appear in a
+      nearby message or in the primary item; the fact is dropped otherwise.
+    - A key_facts fact that names a person found only in the taxonomy block,
+      in neither the primary item nor a nearby message, is dropped.
+
+    Names match case-insensitively on whole words, ignoring punctuation and
+    word order. In a nearby message a name's words must stand together, so a
+    first name from one person and a surname from another do not pass; the
+    primary item only needs to contain every word of the name.
+    Addresses match as word sequences, with street types ignored and unit
+    spellings unified. The people a fact can name are the full names the
+    model listed in any people field plus the people case folders name.
+    """
+    repaired = dict(enrichment)
+    messages = _context_messages(context_text)
+
+    if not messages:
+        cleared = [key for key in _CONTEXT_STRING_KEYS if _has_values(repaired.get(key))]
+        for key in cleared:
+            repaired[key] = ""
+        if cleared:
+            logger.info(
+                "Cleared context fields with no nearby context in the prompt: %s",
+                ", ".join(cleared),
+            )
+
+    evidence = _Evidence(
+        messages,
+        _metadata_values(repaired.get("enr_context_source_message_ids", "")),
+        primary_text,
+    )
+    candidate_names = list(
+        dict.fromkeys(
+            [
+                tokens
+                for key in _PEOPLE_KEYS
+                for tokens in map(_name_tokens, _metadata_values(enrichment.get(key, "")))
+                # A one-word "person" is as often a role ("Tenant") as a
+                # name; a name copied from a folder is a full name.
+                if len(tokens) >= 2
+            ]
+            + _taxonomy_case_names(taxonomy_text)
+        )
+    )
+    dropped: dict[str, int] = {}
+    used: list[_ContextMessage] = []
+
+    # key_facts: a person only the taxonomy block names.
+    taxonomy_words = frozenset(_WORD_RE.findall((taxonomy_text or "").lower()))
+    taxonomy_only = [
+        name
+        for name in candidate_names
+        if name <= taxonomy_words
+        and not evidence.name_in_primary(name)
+        and evidence.message_for_name(name) is None
+    ]
+    facts = _fact_list(repaired.get("enr_key_facts", ""))
+    if facts and taxonomy_only:
+        kept = [
+            fact
+            for fact in facts
+            if not any(
+                _fact_mentions_name(_capitalized_words(fact), name) for name in taxonomy_only
+            )
+        ]
+        if len(kept) != len(facts):
+            repaired["enr_key_facts"] = json.dumps(kept)
+            dropped["key_facts"] = len(facts) - len(kept)
+
+    if messages:
+        people = _metadata_values(repaired.get("enr_context_entities_people", ""))
+        kept_people = []
+        for person in people:
+            name = _name_tokens(person)
+            message = evidence.message_for_name(name) if name else None
+            if name and message is None:
+                continue
+            kept_people.append(person)
+            used.extend([message] if message else [])
+        if len(kept_people) != len(people):
+            repaired["enr_context_entities_people"] = ", ".join(kept_people)
+            dropped["context_entities_people"] = len(people) - len(kept_people)
+
+        places = _metadata_values(repaired.get("enr_context_entities_places", ""))
+        kept_places = []
+        for place in places:
+            message = evidence.message_for_place(place) if _place_parts(place) else None
+            if _place_parts(place) and message is None:
+                continue
+            kept_places.append(place)
+            used.extend([message] if message else [])
+        if len(kept_places) != len(places):
+            repaired["enr_context_entities_places"] = ", ".join(kept_places)
+            dropped["context_entities_places"] = len(places) - len(kept_places)
+
+        raw_facts = (repaired.get("enr_context_key_facts") or "").strip()
+        context_facts = _fact_list(raw_facts)
+        if context_facts is None:
+            context_facts = [raw_facts] if raw_facts else []
+        kept_facts = []
+        for fact in context_facts:
+            sources = evidence.fact_sources(fact, candidate_names)
+            if sources is None:
+                continue
+            kept_facts.append(fact)
+            used.extend(sources)
+        if len(kept_facts) != len(context_facts):
+            repaired["enr_context_key_facts"] = json.dumps(kept_facts)
+            dropped["context_key_facts"] = len(context_facts) - len(kept_facts)
+
+    context_has_values = any(_has_values(repaired.get(key)) for key in _CONTEXT_CONTENT_KEYS)
+    evidence.cite(used)
+    if evidence.added_ids and context_has_values:
+        cited = _metadata_values(repaired.get("enr_context_source_message_ids", ""))
+        repaired["enr_context_source_message_ids"] = ", ".join(
+            dict.fromkeys(cited + evidence.added_ids)
+        )
+
+    if not dropped:
+        return repaired
+
+    # Field names and counts only: a dropped value is exactly what must not
+    # reach the stored row, so the note and the log never repeat it.
+    logger.info(
+        "Context provenance check dropped unsourced values: %s",
+        ", ".join(f"{count} from {key}" for key, count in dropped.items()),
+    )
+    context_dropped = {key: n for key, n in dropped.items() if key != "key_facts"}
+    if not context_dropped:
+        return repaired
+
+    if not context_has_values:
+        repaired["enr_context_confidence"] = ""
+        repaired["enr_context_relationship"] = ""
+        repaired["enr_context_source_message_ids"] = ""
+    note = (
+        "Provenance check dropped values no nearby message supports ("
+        + ", ".join(f"{count} from {key}" for key, count in context_dropped.items())
+        + ")."
+    )
+    existing = (repaired.get("enr_context_warning") or "").strip()
+    repaired["enr_context_warning"] = f"{existing} {note}".strip()
+    return repaired
 
 
 def _move_context_only_facts(
@@ -1131,7 +1624,13 @@ def enrich_document(
                 )
 
             enrichment = parse_enrichment_response(raw_response)
-            enrichment = _repair_context_omissions(enrichment, truncated, context_text)
+            enrichment = _repair_context_omissions(
+                enrichment,
+                truncated,
+                context_text,
+                title=title,
+                taxonomy_text=taxonomy_block,
+            )
             enrichment, card_corrections = ground_card_suffixes(
                 enrichment,
                 source_text=f"{truncated}\n{normalized_context_text}",
