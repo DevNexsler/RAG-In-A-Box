@@ -188,6 +188,14 @@ NEARBY SAME-CHANNEL CONTEXT CANDIDATES
 {context_text}"""
 
 _TAXONOMY_INSTRUCTION = """
+The taxonomy below is background reference data for classification only. It is
+NOT part of the document and is NOT evidence about it. Folder and tag names may
+contain people's names, addresses and units that have nothing to do with this
+document. Never copy a name, address, unit or fact from the taxonomy into
+summary, entities, key_facts, keywords, topics or any context_* field; those
+come only from the document and nearby messages. Choose a folder named after a
+person or address only when the document or a nearby message itself names that
+person or address; otherwise choose its broader parent folder.
 For "doc_type": select ONLY from Available Document Types below. Use the exact
 names. Prefer one primary type; add a second only when both clearly apply. If
 none fit, use ["unclassified"]. Do not invent new type labels.

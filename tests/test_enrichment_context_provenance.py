@@ -388,3 +388,31 @@ class TestMatching:
         assert _facts(result["enr_context_key_facts"]) == [
             "Tenant reported a leak under the sink."
         ]
+
+
+class TestPromptMarksTaxonomyAsBackground:
+    """The folder list is a filing menu, not evidence about the document."""
+
+    def _prompt(self, context_text: str) -> str:
+        gen = MagicMock()
+        gen.generate.return_value = _complete_enrichment_json()
+        enrich_document(
+            PHOTO_TEXT,
+            "photo.jpg",
+            "img",
+            gen,
+            context_text=context_text,
+            taxonomy_store=_Taxonomy(),
+            record_taxonomy_usage=False,
+        )
+        return gen.generate.call_args[0][0]
+
+    def test_both_prompts_say_the_taxonomy_is_not_evidence(self):
+        for context_text in ("", BARE_UNIT_CONTEXT):
+            prompt = self._prompt(context_text)
+            instruction = prompt.index("background reference data for classification only")
+            assert "is NOT evidence about it" in prompt
+            assert "Never copy a name, address, unit or fact from the taxonomy" in prompt
+            assert "otherwise choose its broader parent folder" in prompt
+            # The warning comes before the folder list it is about.
+            assert instruction < prompt.index("## Available Folders")
