@@ -187,6 +187,11 @@ enrichment:
   concurrency: 1                          # docs processed in parallel; 1=serial, 4-8 recommended on paid OpenRouter
   postprocess_enrichment: false           # optional deterministic repair pass; start with ["importance"] if enabled
   postprocess_rules: ["importance"]        # choices: importance, doc_type, key_facts
+  # Person/case folders: a suggested_folder matching one of these regexes (the
+  # match is the parent category; the next path segment is "<Name>-<address>")
+  # is kept only when a name token appears in the document or in a nearby
+  # message the model cited, and model picks never raise its usage_count.
+  # case_folder_patterns: ["(?:^|/)Evictions/"]   # default
   trace_capture:
     enabled: false
     directory: ".evals/llm-traces"
