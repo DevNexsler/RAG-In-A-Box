@@ -97,6 +97,7 @@ from core.sensitive_content import (
     sanitize_sensitive_content,
 )
 from core.source_types import SOURCE_TYPE_BY_EXTENSION, canonical_source_type
+from core.suggested_folder import REASON_SNAPPED, is_case_folder
 from doc_enrichment import (
     ENRICHMENT_FIELDS,
     ENRICHMENT_INPUT_HASH_FIELD,
@@ -205,14 +206,20 @@ class TaxonomyUsageAccumulator:
                     self._counts.pop(entry_id, None)
 
 
-def _taxonomy_usage_ids_from_enrichment(enrichment: dict[str, str]) -> list[str]:
+def _taxonomy_usage_ids_from_enrichment(
+    enrichment: dict[str, str],
+    case_folder_patterns: Iterable[str] | None = None,
+) -> list[str]:
     ids: list[str] = []
     for tag in (enrichment.get("enr_suggested_tags") or "").split(","):
         tag = tag.strip()
         if tag:
             ids.append(f"tag:{tag}")
     folder = (enrichment.get("enr_suggested_folder") or "").strip()
-    if folder:
+    # A model pick never raises a person/case folder's usage_count. The most
+    # used folders are injected into every enrichment prompt, so counting a
+    # wrong case pick advertised that case to the next unrelated document.
+    if folder and not is_case_folder(folder, case_folder_patterns):
         ids.append(f"folder:{folder}")
     for doc_type in (enrichment.get("enr_doc_type") or "").split(","):
         doc_type = doc_type.strip()
@@ -262,9 +269,15 @@ def _strip_enrichment_internal_keys(enrichment: dict[str, str]) -> dict[str, str
     }
 
 
-def _queue_taxonomy_usage(enrichment: dict[str, str], accumulator: TaxonomyUsageAccumulator | None) -> None:
+def _queue_taxonomy_usage(
+    enrichment: dict[str, str],
+    accumulator: TaxonomyUsageAccumulator | None,
+    case_folder_patterns: Iterable[str] | None = None,
+) -> None:
     if accumulator is not None:
-        accumulator.add_many(_taxonomy_usage_ids_from_enrichment(enrichment))
+        accumulator.add_many(
+            _taxonomy_usage_ids_from_enrichment(enrichment, case_folder_patterns)
+        )
 
 
 def _flush_taxonomy_usage(taxonomy_store, accumulator: TaxonomyUsageAccumulator | None, logger) -> None:
@@ -1505,11 +1518,14 @@ def _log_run_completion(
     if enrichment_counters:
         logger.info(
             "Enrichment facet counters: llm_call=%d cache_hit=%d "
-            "doc_type_unknown_labels=%d doc_type_disagreement=%d",
+            "doc_type_unknown_labels=%d doc_type_disagreement=%d "
+            "folder_rejected=%d folder_snapped=%d",
             int(enrichment_counters.get("llm_call", 0)),
             int(enrichment_counters.get("cache_hit", 0)),
             int(enrichment_counters.get("unknown_label", 0)),
             int(enrichment_counters.get("disagreement", 0)),
+            int(enrichment_counters.get("folder_rejected", 0)),
+            int(enrichment_counters.get("folder_snapped", 0)),
         )
 
 
@@ -3304,12 +3320,19 @@ def _process_doc_task(
                     ),
                     postprocess_rules=enrichment_cfg.get("postprocess_rules"),
                     existing_doc_type=prior_doc_type,
+                    case_folder_patterns=enrichment_cfg.get("case_folder_patterns"),
                 )
                 enrichment_failed = bool(enrichment.get("_enrichment_failed"))
                 unknown = int(enrichment.pop("_doc_type_unknown", "0") or "0")
                 disagreement = int(enrichment.pop("_doc_type_disagreement", "0") or "0")
                 _note_enrichment_counter("unknown_label", unknown)
                 _note_enrichment_counter("disagreement", disagreement)
+                folder_repair = enrichment.pop("_suggested_folder_repair", "")
+                if folder_repair:
+                    _note_enrichment_counter(
+                        "folder_snapped" if folder_repair == REASON_SNAPPED
+                        else "folder_rejected"
+                    )
                 _note_enrichment_counter("llm_call")
                 if enrichment_failed:
                     reason = enrichment.pop("_enrichment_failed")
@@ -3326,7 +3349,11 @@ def _process_doc_task(
                 elif not enrichment.get("enr_summary"):
                     logger.warning("Enrichment returned empty summary for '%s' — LLM may have failed silently", doc_id)
                 if not enrichment_failed:
-                    _queue_taxonomy_usage(enrichment, _RUNTIME.get("taxonomy_usage"))
+                    _queue_taxonomy_usage(
+                        enrichment,
+                        _RUNTIME.get("taxonomy_usage"),
+                        enrichment_cfg.get("case_folder_patterns"),
+                    )
                 enrichment.pop("_enrichment_failed", None)
                 enrichment.pop("_enrichment_transient", None)
                 doc_meta.update(_strip_enrichment_internal_keys(enrichment))

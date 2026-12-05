@@ -35,6 +35,11 @@ from core.doc_type_vocabulary import (
     vocabulary_alias_map,
 )
 from core.resilience import is_transient
+from core.suggested_folder import (
+    ground_suggested_folder,
+    is_case_folder,
+    listed_folders,
+)
 from core.tracing import get_tracer
 
 if TYPE_CHECKING:
@@ -1548,6 +1553,7 @@ def enrich_document(
     postprocess_enrichment: bool = False,
     postprocess_rules: Iterable[str] | None = None,
     existing_doc_type: str = "",
+    case_folder_patterns: Iterable[str] | None = None,
 ) -> dict[str, str]:
     """Extract structured metadata from document text using an LLM.
 
@@ -1557,6 +1563,12 @@ def enrich_document(
     ``existing_doc_type`` is the previously stored facet value: when a fresh
     enrichment disagrees, the existing label is kept and a disagreement
     counter is recorded on the result (``_doc_type_disagreement``).
+
+    ``suggested_folder`` is grounded after parsing (core.suggested_folder):
+    it must be a folder the prompt listed, and a person/case folder (matched
+    by ``case_folder_patterns``) must name someone the document or a cited
+    nearby message names. A changed folder is recorded on the result
+    (``_suggested_folder_repair``) and logged.
     """
     with _tracer.start_as_current_span("enrich"):
         if not text or not text.strip():
@@ -1624,6 +1636,9 @@ def enrich_document(
                 )
 
             enrichment = parse_enrichment_response(raw_response)
+            # The model's own citations, before provenance repair infers ids
+            # on its behalf: only these may vouch for a case folder's name.
+            model_cited_ids = enrichment.get("enr_context_source_message_ids", "")
             enrichment = _repair_context_omissions(
                 enrichment,
                 truncated,
@@ -1642,6 +1657,22 @@ def enrich_document(
                     correction.field,
                     correction.claimed,
                     correction.corrected or "(dropped)",
+                )
+            enrichment, folder_repair = ground_suggested_folder(
+                enrichment,
+                listed=listed_folders(taxonomy_block),
+                primary_text=f"{title}\n{text}",
+                context_text=normalized_context_text,
+                cited_message_ids=model_cited_ids,
+                case_folder_patterns=case_folder_patterns,
+            )
+            if folder_repair is not None:
+                (logger.warning if folder_repair.rejected else logger.info)(
+                    "Suggested folder for '%s' %s: %r -> %r",
+                    title,
+                    folder_repair.reason,
+                    folder_repair.claimed,
+                    folder_repair.stored,
                 )
             enrichment = repair_enrichment(
                 enrichment,
@@ -1681,7 +1712,10 @@ def enrich_document(
                         if tag:
                             taxonomy_store.increment_usage(f"tag:{tag}")
                     folder = (enrichment.get("enr_suggested_folder") or "").strip()
-                    if folder:
+                    # A model pick never raises a case folder's usage: the most
+                    # used folders are injected into every later prompt, so a
+                    # wrong case pick would advertise itself to the next doc.
+                    if folder and not is_case_folder(folder, case_folder_patterns):
                         taxonomy_store.increment_usage(f"folder:{folder}")
                     for doc_type in (enrichment.get("enr_doc_type") or "").split(","):
                         doc_type = doc_type.strip()
@@ -1690,6 +1724,8 @@ def enrich_document(
                 except Exception as exc:
                     logger.warning("Failed to increment taxonomy usage: %s", exc)
 
+            if folder_repair is not None:
+                enrichment["_suggested_folder_repair"] = folder_repair.reason
             enrichment[ENRICHMENT_INPUT_HASH_FIELD] = input_hash
             logger.info(
                 "Enriched '%s': doc_type=%s, topics=%s",
