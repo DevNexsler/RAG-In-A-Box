@@ -14,6 +14,8 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
+from core import access_keys
+
 logger = logging.getLogger(__name__)
 
 # Max upload size: 100 MB
@@ -258,7 +260,9 @@ async def download(request: Request) -> FileResponse | JSONResponse:
     if file_path is None:
         return _api_error("invalid_path", "Path escapes documents root")
 
-    if not file_path.is_file():
+    # A file outside the caller's access keys answers exactly like a missing one.
+    caller = access_keys.current_caller()
+    if not file_path.is_file() or (caller is not None and not caller.allows_path(rel_path)):
         return _api_error("not_found", f"File not found: {rel_path}", 404)
 
     return FileResponse(file_path, filename=file_path.name)
@@ -281,15 +285,22 @@ async def list_documents(request: Request) -> JSONResponse:
     else:
         target_dir = docs_root
 
-    if not target_dir.is_dir():
+    # An access-keyed caller sees a directory only if it may read it or it
+    # leads to a folder its keys open, and in it only what its keys cover.
+    caller = access_keys.current_caller()
+    listable = (lambda rel: True) if caller is None else caller.can_list
+    readable = (lambda rel: True) if caller is None else caller.allows_path
+
+    if not target_dir.is_dir() or not listable(directory.strip().strip("/")):
         return _api_error("not_found", f"Directory not found: {directory}", 404)
 
     files = []
     for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
         rel = str(entry.relative_to(docs_root)).replace("\\", "/")
         if entry.is_dir():
-            files.append({"name": entry.name, "type": "directory", "path": rel})
-        elif entry.suffix.lower() in _ALLOWED_EXTENSIONS:
+            if listable(rel):
+                files.append({"name": entry.name, "type": "directory", "path": rel})
+        elif entry.suffix.lower() in _ALLOWED_EXTENSIONS and readable(rel):
             files.append({
                 "name": entry.name,
                 "type": "file",
@@ -425,6 +436,20 @@ async def index_document(request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=status_code)
 
 
+def _route(path: str, handler, method: str, access_class: str) -> Route:
+    """A route whose handler runs only if the caller's access keys allow its class."""
+
+    async def gated(request: Request):
+        try:
+            access_keys.check_access(access_class, f"{method} /api{path}")
+        except access_keys.AccessDenied as exc:
+            return _api_error("forbidden", str(exc), 403)
+        return await handler(request)
+
+    gated.access_class = access_class
+    return Route(path, gated, methods=[method])
+
+
 def build_api_app(documents_root: Path, *, index_root: Path | None = None,
                   source_name: str = "documents", table_name: str = "chunks",
                   identity_roots: list[Path] | None = None) -> Starlette:
@@ -441,15 +466,17 @@ def build_api_app(documents_root: Path, *, index_root: Path | None = None,
     # convertor compiles to ``(?P<rel_path>.*)`` — which also matches the empty
     # remainder. So every exact route under /documents/ must be registered
     # before the catch-all download route, or it is shadowed by it.
+    # Each route declares what it is to an access-keyed caller; _route() puts
+    # the gate in front of the handler. Writes are full-access only.
     routes = [
-        Route("/upload", upload, methods=["POST"]),
-        Route("/documents/accept", accept_document, methods=["POST"]),
-        Route("/documents/accept", accepted_receipt, methods=["GET"]),
-        Route("/search", search, methods=["POST"]),
-        Route("/index/document", index_document, methods=["POST"]),
-        Route("/documents", list_documents, methods=["GET"]),
-        Route("/documents/", list_documents, methods=["GET"]),
-        Route("/documents/{rel_path:path}", download, methods=["GET"]),
+        _route("/upload", upload, "POST", access_keys.FULL_ACCESS_ONLY),
+        _route("/documents/accept", accept_document, "POST", access_keys.FULL_ACCESS_ONLY),
+        _route("/documents/accept", accepted_receipt, "GET", access_keys.FULL_ACCESS_ONLY),
+        _route("/search", search, "POST", access_keys.SCOPED),
+        _route("/index/document", index_document, "POST", access_keys.FULL_ACCESS_ONLY),
+        _route("/documents", list_documents, "GET", access_keys.SCOPED),
+        _route("/documents/", list_documents, "GET", access_keys.SCOPED),
+        _route("/documents/{rel_path:path}", download, "GET", access_keys.SCOPED),
     ]
     app = Starlette(routes=routes)
     app.state.documents_root = Path(documents_root)
