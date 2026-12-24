@@ -3,6 +3,7 @@
 Single service: both querying and indexing via MCP tools. Same config as indexer."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.config import filesystem_source_roots, load_config
-from core import index_freshness
+from core import access_keys, index_freshness
 from core.artifacts import is_communication_sidecar
 from core.logging_setup import configure_logging_from_config
 from core.resilience import CIRCUITS, INPUT_REJECTION_STATUSES, EndpointCircuits
@@ -2883,6 +2884,7 @@ def _file_folders_impl() -> dict:
     )
     include, exclude = scan_patterns(first_fs.get("scan") or config.get("scan", {}))
 
+    caller = access_keys.current_caller()
     folder_counts: Counter = Counter()
     total_files = 0
     visited: set[str] = set()
@@ -2897,6 +2899,8 @@ def _file_folders_impl() -> dict:
             if _matches_any(rel_str, exclude):
                 continue
             if not _matches_any(rel_str, include):
+                continue
+            if caller is not None and not caller.allows_path(rel_str):
                 continue
             total_files += 1
             rel_dir = str(Path(dirpath).relative_to(docs_root)).replace("\\", "/")
@@ -3261,6 +3265,64 @@ if HAS_MCP and FastMCP is not None:
     _TOOL_SPAN_ARG_ALLOWLIST = ("top_k", "doc_id", "source", "source_name", "return_mode", "background")
     _mcp_tracer = get_tracer("mcp")
 
+    # --- Access keys ------------------------------------------------------
+    # What each tool is to an access-keyed caller (core/access_keys.py). The
+    # same wrapper that traces a tool passes it through the gate, so a tool
+    # missing from this table is refused to keyed callers, and
+    # tests/test_access_keys_contract.py fails until it is classified.
+    TOOL_ACCESS = {
+        # Read the index or the document tree: limited by the caller's filter.
+        "file_search": access_keys.SCOPED,
+        "comm_lookup": access_keys.SCOPED,
+        "file_get_chunk": access_keys.SCOPED,
+        "file_get_doc_chunks": access_keys.SCOPED,
+        "file_list_documents": access_keys.SCOPED,
+        "file_recent": access_keys.SCOPED,
+        "file_facets": access_keys.SCOPED,
+        "file_folders": access_keys.SCOPED,
+        # FactBook and Comm-Data-Store have no folders: company-wide data.
+        "context_builder": access_keys.COMPANY_ONLY,
+        # The taxonomy is the shared vocabulary, not documents.
+        "file_taxonomy_list": access_keys.NO_DOCUMENT_DATA,
+        "file_taxonomy_get": access_keys.NO_DOCUMENT_DATA,
+        "file_taxonomy_search": access_keys.NO_DOCUMENT_DATA,
+        # SOR enforces its keys by database login; this server has one login.
+        "sor_query": access_keys.FULL_ACCESS_ONLY,
+        "sor_schema": access_keys.FULL_ACCESS_ONLY,
+        # Operator views over the whole index: counts, health, every path.
+        "file_status": access_keys.FULL_ACCESS_ONLY,
+        "file_audit_log": access_keys.FULL_ACCESS_ONLY,
+        # Writes.
+        "file_taxonomy_add": access_keys.FULL_ACCESS_ONLY,
+        "file_taxonomy_update": access_keys.FULL_ACCESS_ONLY,
+        "file_taxonomy_delete": access_keys.FULL_ACCESS_ONLY,
+        "file_taxonomy_import": access_keys.FULL_ACCESS_ONLY,
+        "file_index_update": access_keys.FULL_ACCESS_ONLY,
+        "file_index_document": access_keys.FULL_ACCESS_ONLY,
+    }
+
+    def _tool_caller():
+        """The caller of the HTTP request that carried this tool call.
+
+        A tool runs in its MCP session's task, which keeps the context of the
+        request that opened the session, so the caller is read from the request
+        each call arrived on. Without one (stdio, in-process) the ambient
+        caller stands.
+        """
+        try:
+            request = mcp._mcp_server.request_context.request
+        except LookupError:
+            request = None
+        if request is None:
+            return access_keys.current_caller()
+        return request.scope.get(access_keys.ASGI_SCOPE_KEY)
+
+    @contextlib.contextmanager
+    def _tool_access(tool_name):
+        with access_keys.acting_as(_tool_caller()):
+            access_keys.check_access(TOOL_ACCESS.get(tool_name), f"Tool {tool_name}")
+            yield
+
     def _with_tool_span(fn, tool_name=None):
         import functools
         import inspect
@@ -3287,7 +3349,7 @@ if HAS_MCP and FastMCP is not None:
                 with _mcp_tracer.start_as_current_span(
                     f"mcp.tool.{tool_name}",
                     attributes=_span_attributes(args, kwargs),
-                ):
+                ), _tool_access(tool_name):
                     return await fn(*args, **kwargs)
 
             return async_wrapper
@@ -3305,7 +3367,7 @@ if HAS_MCP and FastMCP is not None:
             with _mcp_tracer.start_as_current_span(
                 f"mcp.tool.{tool_name}",
                 attributes=_span_attributes(args, kwargs),
-            ):
+            ), _tool_access(tool_name):
                 from threading import Event
                 from core.rerank_cancellation import rerank_cancel_event
 
@@ -4167,6 +4229,20 @@ if HAS_MCP and FastMCP is not None:
 
                 api_key = os.environ.get("API_KEY")
                 config = load_config()
+                # Raises on an invalid section or callers file: the server
+                # does not start half-configured.
+                access_policy = access_keys.Policy.from_config(config)
+                if access_policy is not None:
+                    if not api_key:
+                        raise access_keys.AccessKeysConfigError(
+                            "access_keys is configured but API_KEY is not set: "
+                            "without it every request would have full access"
+                        )
+                    logger.info(
+                        "Access keys enabled: %d keyed caller(s): %s",
+                        len(access_policy.caller_names),
+                        ", ".join(access_policy.caller_names) or "none",
+                    )
 
                 if api_key:
                     fp = hashlib.sha256(api_key.encode()).hexdigest()[:6]
@@ -4228,6 +4304,11 @@ if HAS_MCP and FastMCP is not None:
                             status_code=503,
                         )
 
+                # The probes answer without a token, so there is no caller to
+                # limit: they report operational state, nothing about documents.
+                _health.access_class = access_keys.NO_DOCUMENT_DATA
+                _health_providers.access_class = access_keys.NO_DOCUMENT_DATA
+
                 # Compose: /health* → probes, /api/* → REST API, everything else → MCP
                 app = Starlette(routes=[
                     Route("/health", _health, methods=["GET"]),
@@ -4240,9 +4321,10 @@ if HAS_MCP and FastMCP is not None:
                     expected = f"Bearer {api_key}".encode()
 
                     class AuthMiddleware:
-                        def __init__(self, app, expected):
+                        def __init__(self, app, expected, access_policy=None):
                             self.app = app
                             self.expected = expected
+                            self.access_policy = access_policy
 
                         async def __call__(self, scope, receive, send):
                             if scope["type"] in ("http", "websocket"):
@@ -4259,6 +4341,18 @@ if HAS_MCP and FastMCP is not None:
                                     elif name == b"user-agent":
                                         user_agent = value
                                 if not hmac.compare_digest(auth_value, self.expected):
+                                    # Not the shared API_KEY (full access): the
+                                    # token must belong to an access-keyed caller.
+                                    caller = (
+                                        self.access_policy.authenticate(auth_value)
+                                        if self.access_policy is not None
+                                        else None
+                                    )
+                                    if caller is not None:
+                                        scope[access_keys.ASGI_SCOPE_KEY] = caller
+                                        with access_keys.acting_as(caller):
+                                            await self.app(scope, receive, send)
+                                        return
                                     if not auth_value:
                                         reason = "missing"
                                     elif not auth_value.startswith(b"Bearer "):
@@ -4283,7 +4377,7 @@ if HAS_MCP and FastMCP is not None:
                                     return
                             await self.app(scope, receive, send)
 
-                    app = AuthMiddleware(app, expected)
+                    app = AuthMiddleware(app, expected, access_policy)
 
                 uvi_config = uvicorn.Config(app, host=host, port=port, log_level="info")
                 server = uvicorn.Server(uvi_config)

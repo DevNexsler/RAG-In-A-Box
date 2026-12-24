@@ -333,6 +333,26 @@ mcp:
   host: "127.0.0.1"
   port: 7788
 
+# --- Access keys (optional) ---
+# Limits which documents a caller can read; off unless this section exists.
+# Each department key claims folders under the documents root. Whatever no key
+# claims is company-wide and needs the "company" key. The shared API_KEY keeps
+# full access. Callers (token hash + key list) live in callers_file, outside
+# git. See docs/access-keys.md.
+# access_keys:
+#   callers_file: "/app/access-callers.yaml"
+#   keys:
+#     collections:
+#       folders:
+#         - "Projects/Evictions"
+#         - "Areas/Collections"
+#     finance:
+#       folders: ["Areas/Finance"]
+#     staff:
+#       folders: []                        # no personnel folder yet
+#     restricted:
+#       folders: ["Areas/Finance/Tax-IDs"]  # the deepest claim decides
+
 # --- Tracing (optional) ---
 # OTEL spans written as JSONL files by core/tracing.py — no collector, no UI.
 # tracing:

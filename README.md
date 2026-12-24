@@ -419,6 +419,7 @@ render.yaml                  Render.com deployment descriptor
 tests/                       ~454 tests
 docs/architecture.md         Search pipeline, schema, component details
 docs/vps-architecture.md     VPS/cloud deployment architecture
+docs/access-keys.md          Per-caller access keys: limit a token to departments' folders
 ```
 
 ## License
