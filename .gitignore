@@ -1,5 +1,7 @@
 # Secrets
 .env
+# Access-key callers: token hashes and who holds which keys (docs/access-keys.md)
+access-callers*.yaml
 
 # Config (contains local paths — use config.yaml.example as template)
 config.yaml

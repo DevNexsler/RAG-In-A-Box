@@ -24,7 +24,7 @@ from llama_index.core.vector_stores.utils import node_to_metadata_dict
 from llama_index.vector_stores.lancedb import LanceDBVectorStore
 from llama_index.vector_stores.lancedb.base import TableNotFoundError
 
-from core import lance_session
+from core import access_keys, lance_session
 from core.storage import SearchHit
 from core.tracing import get_tracer
 from doc_enrichment import CORE_ENRICHMENT_FIELDS
@@ -1796,7 +1796,27 @@ class LanceDBStore:
         if filter_ast is not None:
             parts.append(self._build_filter_ast_clause(filter_ast))
 
+        scope = self._access_scope()
+        if scope:
+            parts.append(scope)
+
         return " AND ".join(parts) if parts else None
+
+    def _access_scope(self) -> str | None:
+        """Row filter for the access-keyed caller being served; None for full access.
+
+        Every caller-facing read applies it, here or through _build_where_clause,
+        so a tool cannot return rows its caller's keys do not cover. It is read
+        on the calling thread: worker pools do not inherit the caller.
+        """
+        caller = access_keys.current_caller()
+        if caller is None:
+            return None
+        return caller.sql_filter(self._metadata_subfields())
+
+    def _in_access_scope(self, where: str) -> str:
+        scope = self._access_scope()
+        return f"({where}) AND {scope}" if scope else where
 
     # --- Shared row-to-hit converter ---
 
@@ -2486,9 +2506,11 @@ class LanceDBStore:
         Uses Lance SQL DISTINCT — reads only the doc_id column, no vectors or text.
         Raises on failure so callers get a proper error (not empty results).
         """
+        where = self._in_access_scope("doc_id IS NOT NULL")
+
         def _op():
             ds = self._vs.table.to_lance()
-            batches = ds.sql("SELECT DISTINCT doc_id FROM dataset WHERE doc_id IS NOT NULL").build().to_batch_records()
+            batches = ds.sql(f"SELECT DISTINCT doc_id FROM dataset WHERE {where}").build().to_batch_records()
             if not batches:
                 return []
             return pa.Table.from_batches(batches)["doc_id"].to_pylist()
@@ -2598,7 +2620,8 @@ class LanceDBStore:
 
         Raises on failure so callers get a proper error (not zero).
         """
-        return self._run_read_with_recovery(lambda: self._vs.table.count_rows(), 0)
+        scope = self._access_scope()
+        return self._run_read_with_recovery(lambda: self._vs.table.count_rows(scope), 0)
 
     def _delete_doc_rows(self, doc_id: str) -> None:
         """Delete every chunk row of one document with our own filter.
@@ -3295,11 +3318,15 @@ class LanceDBStore:
         Uses Lance SQL with GROUP BY, ORDER BY, and LIMIT — all server-side.
         No vectors or text loaded. Raises on failure so callers get a proper error.
         """
+        scope = self._access_scope()
+
         def _op():
             ds = self._vs.table.to_lance()
             available = self._metadata_subfields()
 
             where_parts: list[str] = ["doc_id IS NOT NULL"]
+            if scope:
+                where_parts.append(scope)
             if source_type and "source_type" in available:
                 where_parts.append(f"metadata.source_type = '{self._sql_escape(source_type)}'")
             if folder and "folder" in available:
@@ -3435,6 +3462,8 @@ class LanceDBStore:
         total_chunks = self.count_chunks()
         if total_chunks == 0:
             return {"total_docs": 0, "total_chunks": 0}
+        scope = self._access_scope()
+
         def _op():
             available = self._metadata_subfields()
 
@@ -3451,10 +3480,11 @@ class LanceDBStore:
             if "tags" in available:
                 projection["tags"] = "metadata.tags"
 
-            batches = (
-                self._vs.table.search(None)
-                .select(projection)
-                .to_batches(batch_size=self._FACET_SCAN_BATCH_SIZE)
+            scan = self._vs.table.search(None)
+            if scope:
+                scan = scan.where(scope, prefilter=True)
+            batches = scan.select(projection).to_batches(
+                batch_size=self._FACET_SCAN_BATCH_SIZE
             )
 
             # Deduplicate by doc_id and count facet values across batches.
@@ -3584,12 +3614,14 @@ class LanceDBStore:
         Uses predicate pushdown with BTREE index — O(log n), no full scan.
         Loads text + metadata for the matching row only; no vectors.
         """
+        where = self._in_access_scope(
+            f"doc_id = '{self._sql_escape(doc_id)}' AND metadata.loc = '{self._sql_escape(loc)}'"
+        )
+
         def _op():
-            esc_doc = self._sql_escape(doc_id)
-            esc_loc = self._sql_escape(loc)
             rows = (
                 self._vs.table.search(None)
-                .where(f"doc_id = '{esc_doc}' AND metadata.loc = '{esc_loc}'", prefilter=True)
+                .where(where, prefilter=True)
                 .select(["doc_id", "text", "metadata"])
                 .limit(1)
                 .to_list()
@@ -3606,11 +3638,12 @@ class LanceDBStore:
         Uses predicate pushdown with BTREE index — O(log n + k), no full scan.
         Loads text + metadata for matching rows only; no vectors.
         """
+        where = self._in_access_scope(f"doc_id = '{self._sql_escape(doc_id)}'")
+
         def _op():
-            esc_doc = self._sql_escape(doc_id)
             rows = (
                 self._vs.table.search(None)
-                .where(f"doc_id = '{esc_doc}'", prefilter=True)
+                .where(where, prefilter=True)
                 .select(["doc_id", "text", "metadata"])
                 .to_list()
             )
