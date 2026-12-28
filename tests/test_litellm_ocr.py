@@ -156,6 +156,82 @@ def test_extract_sends_a_page_within_the_budget_byte_for_byte(
     assert _posted_image(captured) == ("data:image/png;base64", page.read_bytes())
 
 
+# What the `ocr` route answers for a form page the model loops on: HTTP 200, cut
+# at the deployment's max_tokens, the page's opening text and then the loop
+# (#4816; nine real scanned form pages ended this way).
+_LOOPED_PAGE = {
+    "choices": [
+        {
+            "finish_reason": "length",
+            "message": {"content": "Employee's Withholding Certificate" + " ." * 4000},
+        }
+    ]
+}
+
+
+def _looped_route(monkeypatch) -> list[str]:
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append(kwargs["json"]["model"])
+        return httpx.Response(
+            200, json=_LOOPED_PAGE, request=httpx.Request("POST", url)
+        )
+
+    monkeypatch.setattr(
+        "providers.fallback.litellm_fallback.httpx.post", fake_post
+    )
+    return calls
+
+
+def test_extract_cut_at_the_output_cap_is_a_failed_page(monkeypatch, tmp_path):
+    """#4816: a transient page failure, the kind that keeps the indexed version.
+    Asked once: the same page at temperature 0 loops again, and each try holds
+    an engine for up to two minutes."""
+    page = tmp_path / "page.png"
+    page.write_bytes(b"image")
+    calls = _looped_route(monkeypatch)
+    provider = LiteLLMOCR("http://lite/v1", "ocr", "vision", api_key="k")
+
+    with pytest.raises(Exception) as caught:
+        provider.extract(page)
+
+    assert is_transient(caught.value)
+    assert calls == ["ocr"]
+
+
+def test_pdf_page_cut_at_the_output_cap_contributes_no_text(monkeypatch, tmp_path):
+    import pymupdf
+
+    from extractors import begin_degradation_capture, collect_degradations, extract_pdf
+
+    pdf = tmp_path / "scan.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.save(str(pdf))
+    _looped_route(monkeypatch)
+    provider = LiteLLMOCR("http://lite/v1", "ocr", "vision", api_key="k")
+
+    begin_degradation_capture()
+    result = extract_pdf(pdf, ocr_provider=provider)
+
+    assert "Withholding" not in result.full_text
+    assert [(d.reason, d.transient) for d in collect_degradations()] == [
+        ("ocr_page_failed:0", True)
+    ]
+
+
+def test_describe_cut_at_the_output_cap_keeps_its_text(monkeypatch, tmp_path):
+    """A shortened description is still a description; only a page's verbatim
+    text has to be whole."""
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"image")
+    _looped_route(monkeypatch)
+    provider = LiteLLMOCR("http://lite/v1", "ocr", "vision", api_key="k")
+
+    assert provider.describe(image).startswith("Employee's Withholding")
+
+
 def test_describe_routes_to_vision_alias(monkeypatch, tmp_path):
     image = tmp_path / "photo.png"
     image.write_bytes(b"image")

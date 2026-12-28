@@ -152,6 +152,7 @@ class LiteLLMOCR(OCRProvider):
             _extract_encoder,
             api_key=api_key,
             timeout=timeout,
+            reject_truncated=True,
         )
         self._describe_client = LiteLLMFallback(
             self.endpoint,
