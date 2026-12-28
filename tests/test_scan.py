@@ -3026,13 +3026,29 @@ def test_vector_index_failure_is_a_warning_not_a_failed_run(tmp_path):
 def test_noop_diff_still_merges_an_unindexed_vector_tail(tmp_path):
     """Rows the single-document path wrote since the last sweep are flat-scanned
     until merged. A sweep with nothing else to do must still run the
-    incremental index step, or that tail grows forever."""
+    incremental index step once that tail is due, or it grows forever."""
+    from lancedb_store import INDEX_MERGE_TAIL_ROWS
+
     fake_store = _fake_store_for_vector_index_tests()
-    fake_store.vector_index_stats.return_value = _vector_index_stats(12)
+    fake_store.vector_index_stats.return_value = _vector_index_stats(INDEX_MERGE_TAIL_ROWS)
 
     _run_flow_with_fts_store(tmp_path, fake_store, ([], []))
 
     fake_store.ensure_fts_index.assert_called_once_with()
+    fake_store.create_fts_index.assert_not_called()
+
+
+def test_noop_diff_leaves_a_short_vector_tail_unmerged(tmp_path):
+    """A merge rewrites the whole index set, so a no-op sweep does not start
+    one (or log one) for a tail the store would only defer."""
+    from lancedb_store import INDEX_MERGE_TAIL_ROWS
+
+    fake_store = _fake_store_for_vector_index_tests()
+    fake_store.vector_index_stats.return_value = _vector_index_stats(INDEX_MERGE_TAIL_ROWS - 1)
+
+    _run_flow_with_fts_store(tmp_path, fake_store, ([], []))
+
+    fake_store.ensure_fts_index.assert_not_called()
     fake_store.create_fts_index.assert_not_called()
 
 

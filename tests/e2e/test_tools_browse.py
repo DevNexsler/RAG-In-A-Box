@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 import anyio
 import pytest
 
-from tests.e2e.client import get_hook_events
+from lancedb_store import INDEX_MERGE_TAIL_ROWS
+from tests.e2e.client import get_hook_events, search_hits
 from tests.e2e.conftest import (
     COMPOSE_FILE,
     EXPECTED_CORPUS_DOCS,
@@ -99,10 +100,10 @@ async def test_status_healthy_shape(indexed_corpus, mcp_session):
     # vector search brute-force scans the whole fp32 column and a search burst
     # OOM-kills the container (20 restarts on 2026-09-06). And it must be ONE
     # index covering every row: rows that earlier tests wrote through the
-    # single-document path sit in an unindexed tail until the next sweep merges
-    # them (test_second_sweep_merges_new_rows_into_the_single_vector_index
-    # sweeps and asserts that tail is 0), so here the invariant is coverage,
-    # not an empty tail.
+    # single-document path sit in an unindexed tail until a sweep finds it long
+    # enough to merge (test_second_sweep_keeps_one_vector_index_and_a_bounded_tail
+    # sweeps and asserts that bound), so here the invariant is coverage, not an
+    # empty tail.
     assert health["vector_index_available"] is True
     vector_index = health["vector_index"]
     assert vector_index["available"] is True, vector_index
@@ -263,17 +264,20 @@ async def test_index_update_scoped_sweep(indexed_corpus, mcp_session):
             )
 
 
-async def test_second_sweep_merges_new_rows_into_the_single_vector_index(
+async def test_second_sweep_keeps_one_vector_index_and_a_bounded_tail(
     indexed_corpus, api, mcp_session
 ):
-    """Rows written after the index was built are flat-scanned until the next
-    sweep merges them. The merge must fold them into the ONE existing index —
-    unindexed tail back to 0, num_indices still 1 — through the real image and
-    the real flow, not a mocked store."""
+    """Rows written after the index was built are flat-scanned until a sweep
+    merges them, and a merge rewrites the whole index set, so a sweep defers it
+    while the tail is short. Through the real image and the real flow, not a
+    mocked store: after a second sweep that adds one small file there is still
+    ONE index, every row is either indexed or in a tail shorter than the merge
+    threshold (so it cannot grow forever, and never reads stale), and the new
+    rows are searchable from that tail."""
     before = (await mcp_session.call_tool_json("file_status", {}))["health"]["vector_index"]
     assert before["available"] is True, before
 
-    content = b"# Tail\n\nRows added after the first sweep are merged, not scanned forever.\n"
+    content = b"# Tail\n\nRows added after the first sweep stay searchable until the zymurgy merge.\n"
     resp = await api.post("/api/upload", files={"file": ("vector-tail-note.md", content)})
     assert resp.status_code == 201, resp.text
     started = await mcp_session.call_tool_json("file_index_update", {})
@@ -287,7 +291,16 @@ async def test_second_sweep_merges_new_rows_into_the_single_vector_index(
 
     after = status["health"]["vector_index"]
     assert after["available"] is True, after
-    assert after["indexed_rows"] > before["indexed_rows"], (before, after)
-    assert after["unindexed_rows"] == 0, after
     assert after["num_indices"] == 1, after
-    assert after["indexed_rows"] == status["chunk_count"], (after, status["chunk_count"])
+    assert after["indexed_rows"] + after["unindexed_rows"] == status["chunk_count"], (
+        after, status["chunk_count"])
+    assert after["indexed_rows"] + after["unindexed_rows"] > (
+        before["indexed_rows"] + before["unindexed_rows"]), (before, after)
+    assert after["unindexed_rows"] < INDEX_MERGE_TAIL_ROWS, after
+    assert after["stale"] is False, after
+
+    found = search_hits(
+        await mcp_session.call_tool_json("file_search", {"query": "zymurgy merge", "top_k": 8}),
+        "vector-tail-note",
+    )
+    assert found, "the unmerged tail row is not searchable"

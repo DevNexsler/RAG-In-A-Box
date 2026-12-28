@@ -21,12 +21,22 @@ Consequence: **something must delete old versions**, or they accumulate
 forever. Three mechanisms below manage that, plus a fourth (an independent
 copy) for the "the directory itself is gone" case.
 
-## 1. Index merge (every run) + data compaction (once per day)
+## 1. Index merge (once the tail is due) + data compaction (once per day)
 
-`ensure_fts_index()` runs at the end of each indexing flow. Every run merges
-freshly-written rows into the native BM25 inverted index
-(`optimize.optimize_indices()` — no data rewrite). Keyword search is correct
-even before this runs; the merge is a performance step.
+`ensure_fts_index()` runs at the end of each indexing flow that changed
+anything. It merges freshly-written rows into the search indices — the native
+BM25 inverted index and the vector index — with `optimize.optimize_indices()`
+(no data rewrite), but only once the unindexed tail reaches
+`INDEX_MERGE_TAIL_ROWS` (500 rows, `lancedb_store.py`). The merge collapses
+every index into one, which rewrites the whole index set: measured on a
+176k-row table at about 1.3 GB written per merge, about 96 merges a day, to
+fold in a few dozen rows each time. Keyword and vector search are correct
+before the merge — the tail is flat-scanned — so the merge is a performance
+step, and deferring it costs a scan of at most a few hundred rows per query.
+The threshold stays below `VECTOR_INDEX_STALE_TAIL_ROWS` (1000), so health
+never reports a stale vector index while a merge is merely deferred. More
+than one delta index is merged whatever the tail. The restore-point and prune
+housekeeping below still runs on every such flow.
 
 Full data compaction (`compact_files(compaction_mode="try_binary_copy")`, which
 binary-copies compatible fragments and safely re-encodes incompatible ones)
@@ -198,7 +208,9 @@ docker compose start doc-organizer
   (#1625). It clears itself when the backlog drains. Completed-task counts
   cannot see this state — a long historical drain emits thousands of genuine
   successes while today's attachments wait.
-- `indexer.log` — `FTS index optimized (incremental merge)` = healthy;
+- `indexer.log` — `FTS index optimized (incremental merge)` = healthy, as is
+  `Index merge deferred: N unindexed rows, merges at 500` (the tail is still
+  short; expect many of these per merge);
   `Lance version prune (…): reclaimed N bytes` = the prune is doing real work;
   `Lance orphan index prune (…): reclaimed N bytes (M index directories)` = dead
   index generations are being swept (#1160);
