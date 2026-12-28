@@ -321,7 +321,10 @@ class DocIDStore:
 
         If *event* is provided it is written to the audit log. Otherwise a
         ``registered`` event is logged automatically for new entries, and a
-        ``moved`` event for path changes.
+        ``moved`` event for path changes. A row that already holds these values
+        is left alone, without a write transaction: a scan registers every
+        document on every run, and rewriting them all starves the other writers
+        of the registry, such as a document deposit.
 
         Args:
             source_name: Which Source this doc_id belongs to. Defaults to None,
@@ -335,14 +338,16 @@ class DocIDStore:
             old_path = ""
             if not event:
                 existing = self._conn.execute(
-                    "SELECT rel_path FROM doc_registry WHERE doc_id = ?", (doc_id,)
+                    "SELECT rel_path, source_name FROM doc_registry WHERE doc_id = ?", (doc_id,)
                 ).fetchone()
                 if existing is None:
                     event = self.REGISTERED
                 elif existing[0] != rel_path:
                     event = self.MOVED
                     old_path = existing[0]
-                # else: unchanged — no audit entry needed
+                elif source_name is None or source_name == existing[1]:
+                    return  # unchanged
+                # else: only the source_name changes — no audit entry needed
 
             c = self._conn
             if source_name is None:

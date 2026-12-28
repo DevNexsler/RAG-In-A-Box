@@ -5,7 +5,9 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -14,7 +16,8 @@ from api_server import build_api_app
 from core.index_request_queue import pending_backlog
 from doc_id_store import DocIDStore, extract_id_from_filename
 from document_acceptance import DocumentAcceptance
-from flow_index_vault import scan_filesystem_records
+from flow_index_vault import _scan_and_register_sources, scan_filesystem_records
+from sources.base import SourceRecord
 
 
 @pytest.fixture
@@ -112,6 +115,43 @@ def test_concurrent_retries_share_one_identity_and_work_request(roots):
     assert all(receipt == receipts[0] for receipt in receipts)
     assert len(list(docs.iterdir())) == 1
     assert pending_backlog(index, 'chunks')['pending'] == 1
+
+
+@pytest.mark.anyio
+async def test_a_deposit_is_accepted_while_a_scan_registers_unchanged_records(roots):
+    """#4823: a full run registers every scanned record; rows that did not
+    change must not hold the registry against a deposit."""
+    docs, index = roots
+    records = [
+        SourceRecord(doc_id=f'm{i}', source_type='comm_message', natural_key=f'quo/{i}', mtime=1.0, size=1)
+        for i in range(3)
+    ]
+    source = SimpleNamespace(name='comm_messages', scan=lambda: iter(records))
+    registry = DocIDStore(index / 'doc_registry.db')
+    _scan_and_register_sources([source], registry, index)
+    app = build_api_app(docs, index_root=index)
+
+    writing, deposited = threading.Event(), threading.Event()
+
+    def pause_before_commit(statement):
+        # Holds the pass at its first write, where it owns the write lock.
+        if statement.startswith('COMMIT'):
+            writing.set()
+            deposited.wait(timeout=30)
+
+    registry._conn.set_trace_callback(pause_before_commit)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        scan = executor.submit(_scan_and_register_sources, [source], registry, index)
+        scan.add_done_callback(lambda _: writing.set())
+        try:
+            assert writing.wait(timeout=30)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.post('/documents/accept', files={'file': ('photo.jpg', b'photo')})
+        finally:
+            deposited.set()
+        assert scan.result()[2] == []
+    registry.close()
+    assert response.status_code == 201, response.text
 
 
 def test_existing_paths_and_client_supplied_ids_are_preserved(roots):

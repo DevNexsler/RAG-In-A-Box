@@ -1080,6 +1080,39 @@ class TestSourceNameMigration:
         assert row[1] == "comm_messages"      # source_name was preserved, not reset
         store.close()
 
+    def test_registering_an_unchanged_row_writes_nothing(self, tmp_path):
+        """A scan registers every document on every run; only a change may
+        take the registry's write lock (#4823)."""
+        import sqlite3
+
+        from doc_id_store import DocIDStore
+
+        store = DocIDStore(tmp_path / "reg.db")
+        store.register("x", "path1", source_name="comm_messages")
+        observer = sqlite3.connect(tmp_path / "reg.db")
+
+        def commits_seen():
+            # Moves whenever another connection commits a change.
+            return observer.execute("PRAGMA data_version").fetchone()[0]
+
+        def row():
+            return observer.execute(
+                "SELECT rel_path, source_name FROM doc_registry WHERE doc_id = 'x'"
+            ).fetchone()
+
+        before = commits_seen()
+        store.register("x", "path1", source_name="comm_messages")
+        store.register("x", "path1")  # source_name unspecified: nothing to change
+        assert commits_seen() == before
+
+        store.register("x", "path1", source_name="documents")
+        assert row() == ("path1", "documents")
+        store.register("x", "path2", source_name="documents")
+        assert row() == ("path2", "documents")
+        assert [entry["event"] for entry in store.audit_log()] == ["moved", "registered"]
+        observer.close()
+        store.close()
+
     def test_delete_works_with_namespaced_doc_id(self, tmp_path):
         """delete() must handle namespaced IDs ('alpha::00001') that
         were registered with the namespace prefix."""
