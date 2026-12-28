@@ -1117,3 +1117,40 @@ def test_origin_is_recorded_once_and_leaves_with_the_document(tmp_path):
         assert store.origin(doc_id) is None
     finally:
         store.close()
+
+
+def _wal_bytes(store) -> int:
+    return os.path.getsize(store.db_path + "-wal")
+
+
+def test_reregistering_an_unchanged_mapping_writes_nothing_to_disk(tmp_path):
+    """A sweep re-registers every scanned record. An unchanged one must not
+    cost a WAL frame: on a 131k-row registry that was ~0.6 GB written per sweep."""
+    store = DocIDStore(tmp_path / "reg.db")
+    store.register("aaaaa", "docs/a.md")
+    store.register("sor::task/1", "task/1", source_name="sor")
+    store.set_source_name("aaaaa", "vault")
+    before = _wal_bytes(store)
+
+    for _ in range(50):
+        store.register("aaaaa", "docs/a.md")
+        store.register("sor::task/1", "task/1", source_name="sor")
+        store.set_source_name("aaaaa", "vault")
+
+    assert _wal_bytes(store) == before
+    assert store.lookup_path("aaaaa") == "docs/a.md"
+    assert store.lookup_path("sor::task/1") == "task/1"
+
+
+def test_a_changed_path_or_source_is_still_written(tmp_path):
+    store = DocIDStore(tmp_path / "reg.db")
+    store.register("aaaaa", "docs/a.md")
+    store.register("sor::task/1", "task/1", source_name="sor")
+
+    store.register("aaaaa", "docs/moved.md")
+    store.register("sor::task/1", "task/1", source_name="sor_archive")
+    store.set_source_name("aaaaa", "vault")
+
+    assert store.lookup_path("aaaaa") == "docs/moved.md"
+    sources = dict(store._conn.execute("SELECT doc_id, source_name FROM doc_registry"))
+    assert sources == {"aaaaa": "vault", "sor::task/1": "sor_archive"}
