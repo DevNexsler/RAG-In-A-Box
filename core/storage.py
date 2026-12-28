@@ -158,5 +158,6 @@ class StorageInterface(Protocol):
         ...
 
     def ensure_fts_index(self) -> None:
-        """Create the full-text search index if missing, else merge new rows into it."""
+        """Create the full-text search index if missing, else merge new rows into it
+        once the unindexed tail is long enough to be worth an index rewrite."""
         ...

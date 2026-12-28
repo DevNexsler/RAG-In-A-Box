@@ -136,6 +136,7 @@ from hooks.events import build_document_indexed_event, build_document_not_indexa
 from lancedb_store import (
     LanceDBStore,
     compaction_is_due,
+    index_merge_due,
     open_store_with_recovery,
     vector_index_settings_from_config,
 )
@@ -4936,8 +4937,8 @@ def index_vault_flow(
 
     # Keep the native FTS index current after data changes. The Lance-native
     # index updates incrementally — ensure_fts_index() creates it if missing
-    # and otherwise merges new rows via optimize(); no full rebuild and no
-    # rebuild window where keyword search degrades.
+    # and otherwise merges new rows via optimize() once the unindexed tail is
+    # due; no full rebuild and no rebuild window where keyword search degrades.
     # Self-heal: if the index is unusable, fall back to a full rebuild.
     should_update_fts = bool(
         docs_to_process or docs_to_delete or context_refresh_changed
@@ -4951,9 +4952,10 @@ def index_vault_flow(
         # Rows the single-document path wrote since the last merge sit in an
         # unindexed tail that every vector query flat-scans. A no-op diff
         # would skip the merge and let that tail grow sweep after sweep, so
-        # run the incremental step (optimize_indices covers every index).
+        # run the incremental step (optimize_indices covers every index) once
+        # the tail is due — the same rule the store's merge applies.
         vector_tail = int(store.vector_index_stats().get("unindexed_rows") or 0)
-        if vector_tail:
+        if index_merge_due(vector_tail):
             logger.info(
                 "Vector index has %d unindexed rows after a no-op diff — merging index deltas",
                 vector_tail,

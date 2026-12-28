@@ -96,9 +96,11 @@ def test_ann_index_is_exact_at_this_scale_and_uses_the_index(scaled_store):
     assert _recall(store, rng) >= 0.98
 
 
-def test_tail_added_after_the_build_is_merged_and_found(scaled_store):
+def test_tail_added_after_the_build_is_merged_and_found(scaled_store, monkeypatch):
     store, rng = scaled_store
     assert store.vector_index_available() is True
+    # The sweep merges once the tail reaches the threshold; this tail is at it.
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 50)
     tail = rng.standard_normal((50, DIM)).astype(np.float32)
     store.upsert_nodes([_node("tail.md", f"c:{c}", tail[c].tolist()) for c in range(50)])
     assert store.vector_index_stats()["unindexed_rows"] == 50
@@ -113,13 +115,15 @@ def test_tail_added_after_the_build_is_merged_and_found(scaled_store):
     assert _recall(store, rng) >= 0.98
 
 
-def test_ivf_pq_with_refine_matches_flat_at_this_scale(scaled_store):
+def test_ivf_pq_with_refine_matches_flat_at_this_scale(scaled_store, monkeypatch):
     """The production configuration: PQ codes (32 x 16-dim here, 256 x 16 in
     prod) with exact re-scoring of the top k x refine_factor. Rebuilt over the FLAT index
     the way the operator script does it; recall against the brute-force answer
     must stay high, the merge must keep one index, and the plan must be ANN."""
     store, rng = scaled_store
     defaults = lancedb_store_module.vector_search_settings()
+    # The 40-row tail below is at the merge threshold, so the sweep merges it.
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 40)
     try:
         assert store.ensure_vector_index(index_type="IVF_PQ", num_sub_vectors=32, replace=True) is True
         stats = store.vector_index_stats()

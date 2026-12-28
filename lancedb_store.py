@@ -137,6 +137,14 @@ _VECTOR_INDEX_TYPES = frozenset(
 # long means the merge has stopped running, which is the silent regression
 # the health check exists to surface.
 VECTOR_INDEX_STALE_TAIL_ROWS = 1000
+# A sweep merges index deltas only once the unindexed tail is this long. The
+# merge collapses every index into one, which rewrites the whole index set:
+# about 1.3 GB written per merge on a 176k-row table, and at ~96 sweeps a day
+# that was ~120 GB/day of disk writes to fold in a few dozen rows each time.
+# The tail stays searchable meanwhile (vector and keyword search flat-scan it).
+# Keep this below VECTOR_INDEX_STALE_TAIL_ROWS, so health never reads stale
+# while a merge is merely deferred.
+INDEX_MERGE_TAIL_ROWS = 500
 _VECTOR_NPROBES = _DEFAULT_VECTOR_NPROBES
 _VECTOR_REFINE_FACTOR = _DEFAULT_VECTOR_REFINE_FACTOR
 _VECTOR_SEARCH_GATE_LIMIT = _DEFAULT_MAX_CONCURRENT_VECTOR_SEARCHES
@@ -205,6 +213,13 @@ def ivf_partitions_for(rows: int) -> int:
             rows // _VECTOR_INDEX_ROWS_PER_PARTITION,
         ),
     )
+
+
+def index_merge_due(unindexed_rows: int, num_indices: int = 1) -> bool:
+    """Whether a sweep should merge index deltas now: the unindexed tail has
+    reached INDEX_MERGE_TAIL_ROWS, or more than one delta index exists (every
+    query consults each of them, and health pins a single index)."""
+    return num_indices > 1 or unindexed_rows >= INDEX_MERGE_TAIL_ROWS
 
 
 def empty_vector_index_stats() -> dict[str, Any]:
@@ -2728,8 +2743,9 @@ class LanceDBStore:
         """Make sure the native FTS index exists and is optimized.
 
         Creates the index if missing; otherwise merges newly written rows into
-        the existing index via optimize(). Unindexed rows are still searchable
-        before the merge, so this is a performance step, not a correctness one.
+        the existing index via optimize() once the unindexed tail is long
+        enough (index_merge_due). Unindexed rows are still searchable before
+        the merge, so this is a performance step, not a correctness one.
         Raises on failure so the caller can track the error.
 
         Index-only work: it never forks the data-compaction worker, which is the
@@ -2748,8 +2764,8 @@ class LanceDBStore:
 
             self._finish_index_maintenance(table, date.today())
             return
-        self._optimize_and_prune(table)
-        logger.info("FTS index optimized (incremental merge)")
+        if self._optimize_and_prune(table):
+            logger.info("FTS index optimized (incremental merge)")
 
     def prepare_indexing_maintenance(self) -> None:
         """Reclaim superseded versions before a memory-heavy indexing phase.
@@ -2765,12 +2781,15 @@ class LanceDBStore:
         """
         self._prune_versions("pre-maintenance")
 
-    def _optimize_and_prune(self, table) -> None:
+    def _optimize_and_prune(self, table) -> bool:
         """Merge index deltas, refresh restore points, and prune old versions.
+        Returns whether the merge ran (False: deferred, the tail is short).
 
         This is the every-run half of Lance maintenance: it only merges newly
         written rows into the search indices (optimize_indices — no data
-        rewrite). Rewriting data files is the once-a-day half, and it belongs to
+        rewrite), and only once the unindexed tail is due (index_merge_due);
+        the restore-point and prune housekeeping runs either way. Rewriting
+        data files is the once-a-day half, and it belongs to
         compact_data_files_if_due, which the idle window drives.
 
         Ordering matters: merge -> tag today -> expire tags -> prune. The prune
@@ -2786,8 +2805,9 @@ class LanceDBStore:
         """
         from datetime import date
 
-        self._merge_index_deltas()
+        merged = self._merge_index_deltas()
         self._finish_index_maintenance(table, date.today())
+        return merged
 
     def _finish_index_maintenance(self, table, today) -> None:
         """Stage a safe tag, expire/prune, then retag exact latest."""
@@ -2922,10 +2942,15 @@ class LanceDBStore:
         except OSError as exc:
             logger.warning("Could not record compaction date: %s", exc)
 
-    def _merge_index_deltas(self) -> None:
+    def _merge_index_deltas(self) -> bool:
         """Merge newly written rows into the existing indices without
         rewriting data files. Raises on failure so the flow can fall back to
-        a full FTS rebuild.
+        a full FTS rebuild. Returns False when the merge was deferred.
+
+        The merge rewrites the whole index set, so it waits until the longest
+        unindexed tail across the indices is due (index_merge_due); until then
+        searches flat-scan the tail. An index whose stats cannot be read is
+        merged, as before.
 
         Ask Lance to fold *every* delta, not its default of one: lance 4 (the
         test venv) reads ``num_indices_to_merge=1`` as "the new delta only" and
@@ -2938,13 +2963,25 @@ class LanceDBStore:
 
         dataset = lance.dataset(self._dataset_path())
         deltas = 1
+        tail = 0
+        stats_read = True
         for index in dataset.list_indices():
             try:
                 stats = dataset.stats.index_stats(index["name"])
                 deltas = max(deltas, int(stats.get("num_indices") or 1))
+                tail = max(tail, int(stats["num_unindexed_rows"]))
             except Exception:
+                stats_read = False
                 logger.debug("index_stats unavailable for %r", index, exc_info=True)
+        if stats_read and not index_merge_due(tail, deltas):
+            logger.info(
+                "Index merge deferred: %d unindexed rows, merges at %d",
+                tail,
+                INDEX_MERGE_TAIL_ROWS,
+            )
+            return False
         dataset.optimize.optimize_indices(num_indices_to_merge=deltas + 1)
+        return True
 
     def _prune_versions(self, label: str) -> None:
         """Reclaim superseded, untagged Lance versions older than the

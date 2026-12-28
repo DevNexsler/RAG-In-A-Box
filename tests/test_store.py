@@ -2666,7 +2666,7 @@ def test_fts_finds_rows_added_after_index_creation():
         assert len(hits) == 1
         assert hits[0].doc_id == "b.md"
 
-        store.ensure_fts_index()  # merges the unindexed tail; still searchable after
+        store.ensure_fts_index()  # tail too short to merge yet; still searchable after
         hits = store.keyword_search("quasar astronomy", top_k=10)
         assert len(hits) == 1
 
@@ -3170,12 +3170,14 @@ def test_first_idle_window_of_the_day_compacts_and_records_marker():
         assert marker.read_text().strip() == date.today().isoformat()
 
 
-def test_maintenance_compacts_at_most_once_per_day():
+def test_maintenance_compacts_at_most_once_per_day(monkeypatch):
     """A second idle window on the same day must not rewrite data files (per-run
     compaction × retained restore tags is what grew the index to 350 GB) —
-    while an index run still merges newly written rows into the FTS index."""
+    while an index run still merges a due tail of newly written rows into the
+    FTS index."""
     from datetime import date
 
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 1)
     with tempfile.TemporaryDirectory() as tmpdir:
         store = LanceDBStore(tmpdir, "test_chunks")
         vec = [0.0] * 768
@@ -3314,7 +3316,7 @@ def test_tag_expiry_reclaims_pinned_versions_same_run():
         assert pinned_version not in versions
 
 
-def test_index_maintenance_reclaims_orphan_index_directories():
+def test_index_maintenance_reclaims_orphan_index_directories(monkeypatch):
     """Every `_indices/<uuid>` directory the retained versions cannot reach is
     reclaimed by the maintenance pass (#1160).
 
@@ -3325,6 +3327,9 @@ def test_index_maintenance_reclaims_orphan_index_directories():
     index: 43 MiB) because nothing swept them."""
     import lance
 
+    # Every run below must really merge: a deferred merge orphans nothing, and
+    # the sweep would then pass without having anything to reclaim.
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 1)
     with tempfile.TemporaryDirectory() as tmpdir:
         store = LanceDBStore(tmpdir, "test_chunks")
         vec = [0.0] * 768
@@ -4086,30 +4091,80 @@ def test_vector_index_stats_reports_absent_present_and_unindexed_tail():
         assert stats["stale"] is False
 
 
-def test_index_maintenance_merges_the_tail_into_the_single_vector_index():
-    """The sweep's incremental step (ensure_fts_index -> optimize_indices) must
-    fold new rows into the existing vector index: tail back to 0, still ONE
-    index (a delta-per-merge index type would show num_indices climbing), and
-    the new row reachable through the ANN plan."""
+def _two_late_nodes() -> tuple[list[float], list[TextNode]]:
+    """Two rows written after the indices were built: the unindexed tail."""
+    late = [float(j == 700) for j in range(768)]
+    later = [float(j == 701) for j in range(768)]
+    return late, [
+        _make_node("late.md", "c:0", "quasar telescope", late),
+        _make_node("later.md", "c:0", "nebula spectrum", later),
+    ]
+
+
+def test_index_maintenance_defers_the_merge_while_the_tail_is_short(monkeypatch, caplog):
+    """A merge rewrites the whole index set, so a sweep that wrote only a few
+    rows leaves them in the unindexed tail — where vector and keyword search
+    still find them — runs the housekeeping anyway, and does not log a merge
+    that never happened."""
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 3)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = LanceDBStore(tmpdir, "test_chunks")
+        _seed_onehot_nodes(store, count=6)
+        store.create_fts_index()
+        store.ensure_vector_index()
+        late, nodes = _two_late_nodes()
+        store.upsert_nodes(nodes)
+
+        caplog.set_level(logging.INFO, logger="lancedb_store")
+        with patch.object(
+            store, "_finish_index_maintenance", wraps=store._finish_index_maintenance
+        ) as housekeeping:
+            store.ensure_fts_index()  # what every index run calls after writes
+
+        assert store.vector_index_stats()["unindexed_rows"] == 2
+        assert _fts_unindexed_rows(tmpdir) == 2
+        assert store.vector_search(late, top_k=1)[0].doc_id == "late.md"
+        assert [hit.doc_id for hit in store.keyword_search("quasar", top_k=5)] == ["late.md"]
+        assert housekeeping.call_count == 1
+        assert "Index merge deferred: 2 unindexed rows, merges at 3" in caplog.text
+        assert "FTS index optimized" not in caplog.text
+
+
+def test_index_maintenance_merges_the_tail_into_the_single_vector_index(monkeypatch):
+    """Once the tail reaches INDEX_MERGE_TAIL_ROWS, the sweep's incremental
+    step (ensure_fts_index -> optimize_indices) must fold it into the existing
+    indices: tail back to 0, still ONE index (a delta-per-merge index type
+    would show num_indices climbing), and the new rows reachable through the
+    ANN plan."""
+    monkeypatch.setattr(lancedb_store_module, "INDEX_MERGE_TAIL_ROWS", 2)
     with tempfile.TemporaryDirectory() as tmpdir:
         store = LanceDBStore(tmpdir, "test_chunks")
         _seed_onehot_nodes(store, count=6)
         store.create_fts_index()
         store.ensure_vector_index()
 
-        late = [0.0] * 768
-        late[700] = 1.0
-        store.upsert_nodes([_make_node("late.md", "c:0", "late", late)])
-        assert store.vector_index_stats()["unindexed_rows"] == 1
+        late, nodes = _two_late_nodes()
+        store.upsert_nodes(nodes)
+        assert store.vector_index_stats()["unindexed_rows"] == 2
 
         store.ensure_fts_index()  # what every index run calls after writes
 
         stats = store.vector_index_stats()
         assert stats["unindexed_rows"] == 0
-        assert stats["indexed_rows"] == 7
+        assert stats["indexed_rows"] == 8
         assert stats["num_indices"] == 1
+        assert _fts_unindexed_rows(tmpdir) == 0
         assert "ANNSubIndex" in store.explain_vector_search(late)
         assert store.vector_search(late, top_k=1)[0].doc_id == "late.md"
+
+
+def test_a_deferred_merge_never_reads_as_a_stale_vector_index():
+    """Health calls the index stale past VECTOR_INDEX_STALE_TAIL_ROWS; the
+    merge must come due before that, or normal deferral degrades health."""
+    assert (
+        lancedb_store_module.INDEX_MERGE_TAIL_ROWS
+        < lancedb_store_module.VECTOR_INDEX_STALE_TAIL_ROWS
+    )
 
 
 def test_vector_index_stale_flag_trips_when_the_tail_outgrows_the_threshold(monkeypatch):
