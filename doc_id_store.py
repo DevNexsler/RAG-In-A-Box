@@ -345,13 +345,19 @@ class DocIDStore:
                 # else: unchanged — no audit entry needed
 
             c = self._conn
+            # Every sweep re-registers every scanned record, almost all of them
+            # unchanged. The WHERE on each upsert leaves an unchanged row
+            # unwritten, so its commit writes nothing; without it each call
+            # rewrote the row and committed a WAL frame (~0.6 GB of disk writes
+            # per sweep on a 131k-row registry).
             if source_name is None:
                 # Caller didn't specify — insert 'documents' for new rows,
                 # preserve existing source_name on conflict.
                 c.execute(
                     "INSERT INTO doc_registry (doc_id, rel_path, created, source_name, first_seen_at) "
                     "VALUES (?, ?, ?, 'documents', ?) "
-                    "ON CONFLICT(doc_id) DO UPDATE SET rel_path=excluded.rel_path",
+                    "ON CONFLICT(doc_id) DO UPDATE SET rel_path=excluded.rel_path "
+                    "WHERE doc_registry.rel_path IS NOT excluded.rel_path",
                     (doc_id, rel_path, ts, ts),
                 )
             else:
@@ -361,7 +367,9 @@ class DocIDStore:
                     "VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(doc_id) DO UPDATE SET "
                     "    rel_path=excluded.rel_path, "
-                    "    source_name=excluded.source_name",
+                    "    source_name=excluded.source_name "
+                    "WHERE doc_registry.rel_path IS NOT excluded.rel_path "
+                    "   OR doc_registry.source_name IS NOT excluded.source_name",
                     (doc_id, rel_path, ts, source_name, ts),
                 )
             if event:
@@ -435,9 +443,12 @@ class DocIDStore:
         """
         with self._lock:
             c = self._conn
+            # Runs for every scanned record each sweep: only touch a row whose
+            # source_name actually differs (see register()).
             c.execute(
-                "UPDATE doc_registry SET source_name = ? WHERE doc_id = ?",
-                (source_name, doc_id),
+                "UPDATE doc_registry SET source_name = ? "
+                "WHERE doc_id = ? AND source_name IS NOT ?",
+                (source_name, doc_id, source_name),
             )
             c.commit()
 
