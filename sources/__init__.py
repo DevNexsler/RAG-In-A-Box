@@ -3,12 +3,14 @@
 from sources.base import Source, SourceRecord
 from sources.filesystem import FilesystemSource
 from sources.postgres import PostgresSource, TableSpec
+from sources.sqlite import SqliteSource
 
 __all__ = [
     "Source",
     "SourceRecord",
     "FilesystemSource",
     "PostgresSource",
+    "SqliteSource",
     "TableSpec",
     "build_source",
 ]
@@ -20,7 +22,7 @@ def build_source(config: dict, *, registry=None, pdf_config=None) -> Source:
     Args:
         config: {type, name, ...type-specific keys}
         registry: DocIDStore to pass to filesystem sources. Required for
-            type='filesystem', ignored for type='postgres'.
+            type='filesystem', ignored for the database types.
         pdf_config: PDF extraction config to pass to filesystem sources.
 
     Raises:
@@ -46,6 +48,14 @@ def build_source(config: dict, *, registry=None, pdf_config=None) -> Source:
         return PostgresSource(
             name=name,
             dsn=config["dsn"],
+            tables=tables,
+        )
+
+    if src_type == "sqlite":
+        tables = [TableSpec(**t) for t in config.get("tables", [])]
+        return SqliteSource(
+            name=name,
+            path=config["path"],
             tables=tables,
         )
 

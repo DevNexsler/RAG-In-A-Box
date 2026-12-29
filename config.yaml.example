@@ -278,6 +278,25 @@ event_hooks:
 #       include: ["**/*.md", "**/*.pdf", "**/*.docx", "**/*.xlsx", ...]
 #       exclude: ["99-Archive/**"]
 #
+#   # A SQLite file another program owns (its own memory or log). Read-only:
+#   # the file is opened with mode=ro, never renamed, and gets no doc id in its
+#   # name. Keep it OUTSIDE every filesystem root and mount it read-only. While
+#   # its writer is down the scan fails and this source's documents are left
+#   # as they are. mtime_column holds Unix seconds or ISO-8601 text.
+#   - type: sqlite
+#     name: voice_memory
+#     path: "${VOICE_MEMORY_DB}"        # or a plain path, e.g. /sources/voice/memory.sqlite
+#     tables:
+#       - source_type: voice_call
+#         query: |
+#           SELECT conversation, MAX(person) AS person, MAX(updated) AS updated,
+#                  group_concat(role || ': ' || text, char(10) ORDER BY updated) AS _text
+#           FROM history WHERE person <> '' GROUP BY conversation
+#         id_template: "call/{conversation}"
+#         text_column: _text
+#         mtime_column: updated
+#         metadata_columns: [person, conversation]
+#
 #   - type: postgres
 #     name: comm_messages
 #     dsn: "${COMM_DATA_STORE_DSN}"

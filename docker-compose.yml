@@ -37,6 +37,9 @@ services:
       - ./config.yaml:/app/config.yaml:ro
       - ./.evals:/app/.evals
       - /run/fileshare:/run/fileshare:ro
+      # The voice agent's memory database (its own folder, nothing else in it), for the
+      # read-only `sqlite` source in config.yaml. The folder must exist before `up`.
+      - /home/danpark/projects/LiveKit-VoiceFront-Agent/data/voice-memory:/sources/voice-memory:ro
     command: ["python", "server.py"]
     extra_hosts:
       - "host.docker.internal:host-gateway"
