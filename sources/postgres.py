@@ -9,6 +9,7 @@ don't OOM, and yields a SourceRecord per row.
 
 import hashlib
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Iterator
 
 import psycopg
@@ -45,6 +46,9 @@ class TableSpec:
     objects lack a .timestamp() method and will raise AttributeError).
     Comm-Data-Store's messages/transcripts both have updated_at
     TIMESTAMPTZ columns (added in migration 004).
+
+    A SQLite source (sources/sqlite.py) has no timestamp type: there the
+    column holds Unix seconds (INTEGER/REAL) or ISO-8601 text.
     """
     metadata_columns: list[str] = field(default_factory=list)
     """List of column names to include verbatim in SourceRecord.metadata.
@@ -54,6 +58,69 @@ class TableSpec:
     """
     text_normalizer: str | None = None
     """Optional named normalizer applied before hashing and extraction."""
+
+
+def row_mtime(value) -> float:
+    """The mtime column as Unix seconds: a timestamp (postgres), a number of
+    Unix seconds or ISO-8601 text (sqlite). Empty or NULL is 0.0."""
+    if not value:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        return datetime.fromisoformat(value).timestamp()
+    return value.timestamp()
+
+
+def row_record(spec: TableSpec, row, text_normalizer=None) -> SourceRecord | None:
+    """One result row as a SourceRecord, or None when its text is not to be
+    indexed. Shared by every SQL-backed source (postgres, sqlite), so a row
+    means the same document whichever database it was read from."""
+    doc_id = spec.id_template.format(**row)
+    text = row.get(spec.text_column) or ""
+    change_hash_salts: list[str] = []
+    normalized = normalize_source_text(spec.source_type, text)
+    if not normalized.should_index:
+        return None
+    text = normalized.text
+    if normalized.change_hash_salt:
+        change_hash_salts.append(normalized.change_hash_salt)
+    if text_normalizer is not None:
+        normalized = text_normalizer.normalize(text, row)
+        if not normalized.should_index:
+            return None
+        text = normalized.text
+        if normalized.change_hash_salt:
+            change_hash_salts.append(normalized.change_hash_salt)
+    mtime = row_mtime(row[spec.mtime_column])
+    metadata = {c: row[c] for c in spec.metadata_columns if c in row}
+    metadata["_text"] = text  # cache for zero-IO extract
+    # Content hash for churn-proof change detection: the text is already in
+    # hand, so hashing is free. The indexer compares this instead of mtime, so
+    # an upstream job bumping updated_at without changing the body never
+    # re-indexes.
+    hash_input = text
+    if change_hash_salts:
+        hash_input = f"{'|'.join(change_hash_salts)}\0{text}"
+    change_hash = hashlib.blake2b(
+        hash_input.encode("utf-8"), digest_size=16
+    ).hexdigest()
+    return SourceRecord(
+        doc_id=doc_id,
+        source_type=spec.source_type,
+        natural_key=doc_id,
+        mtime=mtime,
+        size=len(text.encode("utf-8")),
+        metadata=metadata,
+        change_hash=change_hash,
+    )
+
+
+def cached_extract(record: SourceRecord) -> ExtractionResult:
+    """The text row_record cached on the record: no second read of the database."""
+    text = record.metadata.get("_text", "")
+    frontmatter = {k: v for k, v in record.metadata.items() if k != "_text"}
+    return ExtractionResult.from_text(text, frontmatter=frontmatter)
 
 
 # Satisfies the Source protocol from sources.base structurally — no explicit
@@ -109,51 +176,13 @@ class PostgresSource:
                     cur.itersize = 500
                     cur.execute(spec.query)
                     for row in cur:
-                        doc_id = spec.id_template.format(**row)
-                        text = row.get(spec.text_column) or ""
-                        change_hash_salts: list[str] = []
-                        normalized = normalize_source_text(spec.source_type, text)
-                        if not normalized.should_index:
-                            continue
-                        text = normalized.text
-                        if normalized.change_hash_salt:
-                            change_hash_salts.append(normalized.change_hash_salt)
-                        if text_normalizer is not None:
-                            normalized = text_normalizer.normalize(text, row)
-                            if not normalized.should_index:
-                                continue
-                            text = normalized.text
-                            if normalized.change_hash_salt:
-                                change_hash_salts.append(normalized.change_hash_salt)
-                        mtime_val = row[spec.mtime_column]
-                        mtime = mtime_val.timestamp() if mtime_val else 0.0
-                        metadata = {c: row[c] for c in spec.metadata_columns if c in row}
-                        metadata["_text"] = text  # cache for zero-IO extract
-                        # Content hash for churn-proof change detection: the text is
-                        # already in hand, so hashing is free. The indexer compares
-                        # this instead of mtime, so an upstream job bumping
-                        # updated_at without changing the body never re-indexes.
-                        hash_input = text
-                        if change_hash_salts:
-                            hash_input = f"{'|'.join(change_hash_salts)}\0{text}"
-                        change_hash = hashlib.blake2b(
-                            hash_input.encode("utf-8"), digest_size=16
-                        ).hexdigest()
-                        yield SourceRecord(
-                            doc_id=doc_id,
-                            source_type=spec.source_type,
-                            natural_key=doc_id,
-                            mtime=mtime,
-                            size=len(text.encode("utf-8")),
-                            metadata=metadata,
-                            change_hash=change_hash,
-                        )
+                        record = row_record(spec, row, text_normalizer)
+                        if record is not None:
+                            yield record
 
     def extract(self, record: SourceRecord) -> ExtractionResult:
         # Text was cached by scan() — no second round-trip needed.
-        text = record.metadata.get("_text", "")
-        frontmatter = {k: v for k, v in record.metadata.items() if k != "_text"}
-        return ExtractionResult.from_text(text, frontmatter=frontmatter)
+        return cached_extract(record)
 
     def close(self) -> None:
         if self._conn is not None and not self._conn.closed:
