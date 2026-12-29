@@ -286,6 +286,44 @@ def test_transient_outage_on_any_provider_stage_keeps_the_row(runtime):
     )
 
 
+def test_ocr_page_cut_at_the_output_cap_keeps_the_row(runtime, monkeypatch):
+    """#4816: an OCR model that loops on a page answers HTTP 200 with
+    finish_reason=length. That text must not replace the page already indexed."""
+    import pymupdf
+
+    from providers.ocr.litellm_ocr import LiteLLMOCR
+
+    docs_root, store = runtime
+    doc = _write_doc(docs_root, "forms/w4.pdf", "")
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(doc["abs_path"])
+    doc["ext"] = "pdf"
+    answer = {}
+    monkeypatch.setattr(
+        "providers.fallback.litellm_fallback.httpx.post",
+        lambda url, **kwargs: httpx.Response(
+            200, json={"choices": [answer]}, request=httpx.Request("POST", url)
+        ),
+    )
+    fiv._RUNTIME["ocr_provider"] = LiteLLMOCR(
+        "http://lite/v1", "ocr", "vision", api_key="k"
+    )
+
+    answer.update(finish_reason="stop",
+                  message={"content": "Withholding certificate, signed page."})
+    _index(doc, _GoodLLM())
+    assert "signed page" in _stored_row(store, doc["doc_id"])["text"]
+
+    answer.update(finish_reason="length",
+                  message={"content": "Withholding certificate" + " ." * 4000})
+    _index(doc, _GoodLLM())
+
+    stored = _stored_row(store, doc["doc_id"])["text"]
+    assert "signed page" in stored
+    assert ". . . ." not in stored
+
+
 def test_first_index_still_writes_during_an_outage(runtime):
     """Nothing to protect: a partial row beats no row, and the degraded ledger
     re-processes it on a later run."""

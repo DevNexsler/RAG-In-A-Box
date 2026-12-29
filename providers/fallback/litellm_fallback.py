@@ -4,6 +4,7 @@ Contract (matches core.fallback.resolve_with_fallback's fallback_call):
   - unreachable -> raises a transient error (httpx.ConnectError / 5xx via is_transient)
   - input rejected (400/413/422, is_input_rejection) -> raises it as-is: permanent
   - reachable but empty -> returns ""
+  - cut at the output cap, with reject_truncated -> raises OutputTruncated
 Per-modality difference is ONLY (endpoint, model, prompt, encoder).
 """
 from __future__ import annotations
@@ -55,6 +56,15 @@ def video_encoder(path: Path, prompt: str) -> list:
          "video_url": {"url": f"data:video/{fmt};base64,{b64}"}},
     ]
 
+
+class OutputTruncated(TransientError):
+    """The output cap ended the answer, so the text is not the whole answer.
+
+    Transient, so the caller keeps what it already has and tries again on a
+    later run. Not retried within the call: a model that loops on an input
+    loops on it again (#4816)."""
+
+
 # The client shape below is identical for all three modalities.
 
 
@@ -63,7 +73,8 @@ class LiteLLMFallback:
                  *, api_key: str | None = None, timeout: float = 300.0,
                  attempts: int = DEFAULT_ATTEMPTS,
                  backoff: tuple[float, ...] = DEFAULT_BACKOFF,
-                 require_complete: bool = False, max_tokens: int | None = None):
+                 require_complete: bool = False, reject_truncated: bool = False,
+                 max_tokens: int | None = None):
         self.base_url = endpoint.rstrip("/")
         self.model = model
         self.prompt = prompt
@@ -72,6 +83,7 @@ class LiteLLMFallback:
         self.attempts = attempts
         self.backoff = backoff
         self.require_complete = require_complete
+        self.reject_truncated = reject_truncated
         self.max_tokens = max_tokens
         self.api_key = (api_key or os.environ.get("LITELLM_API_KEY", "")
                         or os.environ.get("LITELLM_MASTER_KEY", ""))
@@ -102,6 +114,8 @@ class LiteLLMFallback:
                     from providers.media.openrouter_media import AudioTranscriptTruncated
                     raise AudioTranscriptTruncated("length")
                 raise TransientError("Audio transcript response did not finish completely")
+            if self.reject_truncated and choice.get("finish_reason") == "length":
+                raise OutputTruncated(f"{self.model} answer was cut at the output cap")
             return (choice["message"]["content"] or "").strip()
 
         # call_with_retry re-raises the transient exc UNCHANGED on exhaustion, so an
@@ -109,6 +123,8 @@ class LiteLLMFallback:
         try:
             return call_with_retry(_once, attempts=self.attempts, backoff=self.backoff,
                                    label=f"litellm-fallback {self.model}",
+                                   classify=lambda exc: is_transient(exc)
+                                   and not isinstance(exc, OutputTruncated),
                                    circuit_key=self.base_url)
         except Exception as exc:
             # An input rejection is the provider's verdict on THIS file (a video it
